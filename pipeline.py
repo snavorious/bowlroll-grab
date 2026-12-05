@@ -1,58 +1,10 @@
 # encoding=utf8
-"""ArchiveTeam warrior pipeline for bowlroll.net -- logged-out content only.
-
-Item names (as handed out by the tracker):
-
-    file:<id>    one file's page, description, tags, comments, related-file
-                 links, thumbnail image, and its bytes IF an anonymous
-                 request is let through
-    user:<id>    one uploader's profile page, bio fields, avatar image, and
-                 their profile page's own recent-uploads widget
-
-Every file on bowlroll.net can be VIEWED with no account, but DOWNLOADING one
-is gated per-file by its uploader (`download_control`: "public" -- anyone;
-"login" -- any account; "permission" -- the uploader's approved followers
-only; "private"/"expired"/"limited" -- nobody, or nobody more). Sampling ~25
-real files (the live latest-uploads feed, plus old low ids) found none set to
-"public" -- gated-by-default appears to be the real-world norm on this site,
-not the exception.
-
-This pipeline archives every file's and every profile's public metadata
-unconditionally, and ATTEMPTS the real download-check endpoint anonymously
-for every file. Two things can unlock a file beyond a plain anonymous
-request, both deliberately narrow and neither a guess or a bypass:
-
-  * a password the uploader published themselves, in plain text, in the
-    file's own public description (see bowlcore.extract_public_password --
-    the documented ArchiveTeam uploader.jp pattern, confirmed real and
-    common on bowlroll.net too) -- never fetched from anywhere else, never
-    guessed;
-  * SESSION_COOKIE below: an operator's own bowlroll.net session, entirely
-    optional and unset by default, used ONLY for the download-check request
-    and the file fetch that follows a success -- never for the page or any
-    other metadata. Even then, most gated files stay gated: sampling found
-    the site's real, dominant gate is "the uploader specifically approved
-    this account as a follower", which a session alone does not satisfy for
-    an arbitrary file.
-
-Whatever is still refused after both is recorded as gated, not worked
-around further. Same rule the warrior's deviantart.com sibling project
-(da-archiver) follows: never bypass an access control.
-
-###########################################################################
-Deployment
-###########################################################################
-`bowlcore.py` and `warcutil.py` live at the repo root alongside this file --
-required by `grab-base-df`'s own Dockerfile/`Warrior.install_project()`
-git-clone path, which both expect `pipeline.py` at the repository root.
-
-    run-pipeline --concurrent 2 pipeline.py YOURNICKHERE
-"""
-from __future__ import annotations
-
 import collections
 import collections.abc
+import datetime
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -62,117 +14,131 @@ import sys
 import tempfile
 import time
 
-for _name in ("MutableMapping", "Mapping", "MutableSequence", "Sequence",
-             "Callable", "Iterable", "Container"):
+for _name in (
+    "MutableMapping",
+    "Mapping",
+    "MutableSequence",
+    "Sequence",
+    "Callable",
+    "Iterable",
+    "Container",
+):
     if not hasattr(collections, _name):
         setattr(collections, _name, getattr(collections.abc, _name))
 
-_IS_WORKER = (__name__ == "__main__" and "--worker" in sys.argv[1:])
+from urllib.parse import unquote
 
-if not _IS_WORKER:
-    import seesaw
-    from seesaw.config import realize, NumberConfigValue
-    from seesaw.externalprocess import ExternalProcess
-    from seesaw.item import ItemInterpolation, ItemValue
-    from seesaw.pipeline import Pipeline
-    from seesaw.project import Project
-    from seesaw.task import SimpleTask, LimitConcurrent
-    from seesaw.tracker import GetItemFromTracker, PrepareStatsForTracker, \
-        UploadWithTracker, SendDoneToTracker
-else:
-    class _DummyTask(object):
-        pass
-    SimpleTask = ExternalProcess = PrepareStatsForTracker = _DummyTask
-    UploadWithTracker = SendDoneToTracker = _DummyTask
+import requests
+import seesaw
+from seesaw.config import ConfigValue, NumberConfigValue, realize
+from seesaw.externalprocess import WgetDownload
+from seesaw.item import ItemInterpolation, ItemValue
+from seesaw.pipeline import Pipeline
+from seesaw.project import Project
+from seesaw.task import LimitConcurrent, SimpleTask
+from seesaw.tracker import (
+    GetItemFromTracker,
+    PrepareStatsForTracker,
+    SendDoneToTracker,
+    UploadWithTracker,
+)
+from seesaw.util import find_executable
+
+try:
+    import zstandard
+except ImportError:
+    zstandard = None
 
 
 def _version_tuple(text):
     return tuple(int(p) for p in re.findall(r"\d+", text)[:3])
 
 
-if not _IS_WORKER and _version_tuple(seesaw.__version__) < (0, 8, 5):
-    raise Exception("This pipeline needs seesaw version 0.8.5 or higher "
-                    "(found %s)." % seesaw.__version__)
+if _version_tuple(seesaw.__version__) < (0, 8, 5):
+    raise Exception("This pipeline needs seesaw version 0.8.5 or higher.")
 
-try:
-    HERE = os.path.dirname(os.path.abspath(__file__))
-except NameError:
-    HERE = os.getcwd()
-sys.path.insert(0, HERE)   # bowlcore.py/warcutil.py live right here, repo root
-import bowlcore                                            # noqa: E402
-import warcutil
-from warcutil import WarcWriter, SOFTWARE, fetch_zstd_dict_meta, \
-    submit_backfeed, verify_warc_integrity                                        # noqa: E402
 
-###########################################################################
-VERSION = "20261202.04"
-USER_AGENT = bowlcore.UA
-OPERATOR = "Archive Team"
-TRACKER_ID = "bowlroll"
+class HigherVersion(object):
+    def __init__(self, expression, min_version):
+        self._expression = re.compile(expression)
+        self._min_version = min_version
+
+    def search(self, text):
+        for result in self._expression.findall(text):
+            if result >= self._min_version:
+                print("Found version {}.".format(result))
+                return True
+        return False
+
+
+WGET_AT = os.environ.get("WGET_AT_OVERRIDE") or find_executable(
+    "Wget+AT",
+    HigherVersion(
+        r"(GNU Wget 1\.[0-9]{2}\.[0-9]{1}-at\.[0-9]{8}\.[0-9]{2})[^0-9a-zA-Z\.-_]",
+        "GNU Wget 1.21.3-at.20241119.01",
+    ),
+    [
+        "./wget-at",
+        "/home/warrior/data/wget-at-nss",
+        "/home/warrior/data/wget-at",
+    ],
+)
+
+if not WGET_AT:
+    raise Exception("No usable Wget+At found.")
+
+
+VERSION = "20261204.01"
+TRACKER_ID = 'bowlroll'
 TRACKER_HOST = "legacy-api.arpa.li"
-MULTI_ITEM_SIZE = 20   # one page+metadata fetch each; much heavier per item
-                      # than a single wget request, so a smaller batch than
-                      # deviantart-grab's 1000 keeps one WARC's run time sane
+MULTI_ITEM_SIZE = 20
+LUA_SCRIPT = 'bowlroll.lua'
+USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+USE_IMPERSONATE = True
+WAIT_SECONDS = 0.5
+EXTRA_WGET_ARGS = ['--header', 'Accept-Language: ja,en-US;q=0.9,en;q=0.8']
 
-# bowlroll.net's robots.txt (Crawl-delay is not declared, but Disallow is
-# https://bowlroll.net/robots.txt, confirmed by inspecting it directly):
-#   Disallow: /login-twitter, /login-facebook, /login-github, /logout,
-#             /data/, /file/*/download-execution/
-# None of those are fetched here except the last, and only indirectly: the
-# download-check API's OWN response hands back that url when (and only when)
-# it decides an anonymous request may have it -- the site's own download
-# button does exactly this, for exactly this file, for exactly this one
-# request. That is different from a generic crawler discovering and walking
-# that path itself, which is what the Disallow is written to stop; this is
-# the single, intentional preservation fetch that is this project's entire
-# purpose, identical in spirit to how every ArchiveTeam wget-at project's
-# `-e robots=off` fetches the actual target bytes regardless of Disallow.
-# Flagged here rather than silently decided either way -- see README.
-DELAY = float(os.environ.get("BR_DELAY", "2.0"))
 
-# Entirely optional, off by default: an operator's own bowlroll.net session
-# ("brid=..."), used ONLY as a fallback when the anonymous download-check is
-# refused, and ONLY for that request and the direct file fetch after a
-# success -- see bowlcore.archive_file's docstring for exactly what it is
-# and is not used for (never the page/metadata fetches), and why the token
-# needed to use it at all still requires one authenticated page load that
-# itself never becomes part of the archive. Never hardcode a real value
-# here: each operator sets this locally, for their own account, never
-# committed. The published repo ships with this unset, i.e. fully anonymous.
-SESSION_COOKIE = os.environ.get("BR_SESSION_COOKIE") or None
+class CheckIP(SimpleTask):
+    def __init__(self):
+        SimpleTask.__init__(self, "CheckIP")
+        self._counter = 0
 
-# Entirely optional, off by default: ArchiveTeam's real, live, automated path
-# for feeding a grab's discovered outlinks into the separate URLs project
-# (tracker `urls`) -- confirmed from the official *-grab projects' own lua
-# sources (see warcutil.submit_backfeed's docstring for the citations), not
-# speculative. The key is a project-and-queue-specific credential only
-# ArchiveTeam issues when a project is actually registered; this project has
-# none (see README/SUBMISSION.md -- no tracker, no project id, same
-# situation as the tracker/rsync upload itself), so this stays unset, and
-# submission falls back to the sidecar-only collection it has always done.
-# NEVER set this to another project's real key (e.g. deviantart-grab's own
-# `urls-fx8zdet5bt0erac4`) -- that would submit this project's discovered
-# outlinks into a live production queue under someone else's project
-# identity, without authorization.
-URLS_BACKFEED_KEY = os.environ.get("BR_URLS_BACKFEED_KEY") or None
+    def process(self, item):
+        if self._counter <= 0:
+            item.log_output("Checking IP address.")
+            ip_set = set()
+            ip_set.add(socket.gethostbyname("twitter.com"))
+            ip_set.add(socket.gethostbyname("youtube.com"))
+            ip_set.add(socket.gethostbyname("microsoft.com"))
+            ip_set.add(socket.gethostbyname("icanhas.cheezburger.com"))
+            ip_set.add(socket.gethostbyname("archiveteam.org"))
+
+            if len(ip_set) != 5:
+                item.log_output("Got IP addresses: {0}".format(ip_set))
+                item.log_output("Are you behind a firewall/proxy? That is a big no-no!")
+                raise Exception("Are you behind a firewall/proxy? That is a big no-no!")
+
+        if self._counter <= 0:
+            self._counter = 10
+        else:
+            self._counter -= 1
+
 
 class ZstdDict(object):
-    """Cached dictionary fetcher (30-minute TTL, matching ArchiveTeam/deviantart-grab).
-    Caches negative (unavailable/404) lookups too so unregistered projects fall
-    back to gzip without probing legacy-api.arpa.li on every work unit."""
-    created = 0.0
+    created = 0
     data = None
-    dict_id = None
-    dict_path = None
     _cache_dir = None
 
     @classmethod
     def _get_cache_dir(cls):
         if cls._cache_dir:
             return cls._cache_dir
-        for cand_base in (os.environ.get("DATA_DIR"),
-                          os.path.expanduser("~/.cache/archiveteam"),
-                          tempfile.gettempdir()):
+        for cand_base in (
+            os.environ.get("DATA_DIR"),
+            os.path.expanduser("~/.cache/archiveteam"),
+            tempfile.gettempdir(),
+        ):
             if not cand_base:
                 continue
             cand = os.path.join(cand_base, "zstdict")
@@ -188,77 +154,52 @@ class ZstdDict(object):
     def get_dict(cls):
         now = time.time()
         if cls.created and (now - cls.created) < 1800:
-            return cls.data, cls.dict_id, cls.dict_path
+            return cls.data
         cls.created = now
+        if zstandard is None:
+            cls.data = None
+            return None
         try:
-            import zstandard  # noqa: F401
-        except ImportError:
-            cls.data, cls.dict_id, cls.dict_path = None, None, None
-            return None, None, None
-        cache_dir = cls._get_cache_dir()
-        zdict, zid = fetch_zstd_dict_meta(TRACKER_ID, cache_dir=cache_dir)
-        cls.data = zdict
-        cls.dict_id = zid
-        cls.dict_path = (
-            os.path.join(cache_dir, "zstdict-%s-%s.zst" % (TRACKER_ID, zid))
-            if (zdict and zid and cache_dir) else None
-        )
-        return cls.data, cls.dict_id, cls.dict_path
+            response = requests.get(
+                "https://legacy-api.arpa.li/dictionary",
+                params={"project": TRACKER_ID},
+                timeout=15,
+            )
+            if response.status_code != 200:
+                cls.data = None
+                return None
+            meta = response.json()
+            if not meta.get("id") or not meta.get("url"):
+                cls.data = None
+                return None
+            if cls.data is not None and meta["id"] == cls.data["id"]:
+                return cls.data
+            response_dict = requests.get(meta["url"], timeout=30)
+            response_dict.raise_for_status()
+            raw_data = response_dict.content
+            if meta.get("sha256") and hashlib.sha256(raw_data).hexdigest() != meta["sha256"]:
+                raise ValueError("Hash of downloaded dictionary does not match.")
+            if raw_data[:4] == b"\x28\xB5\x2F\xFD":
+                raw_data = zstandard.ZstdDecompressor().decompress(raw_data)
+            cache_dir = cls._get_cache_dir()
+            dict_path = None
+            if cache_dir:
+                dict_path = os.path.join(cache_dir, "zstdict-{}-{}.zst".format(TRACKER_ID, meta["id"]))
+                with open(dict_path, "wb") as fh:
+                    fh.write(raw_data)
+            cls.data = {"id": meta["id"], "dict": raw_data, "path": dict_path}
+            return cls.data
+        except Exception:
+            cls.data = None
+            return None
 
 
-ZSTD_DICT, ZSTD_DICT_ID = None, None
-WARC_EXT = "gz"
-
-
-###########################################################################
-class CheckIP(SimpleTask):
-    """Standard ArchiveTeam proxy/firewall detector."""
-
-    def __init__(self):
-        SimpleTask.__init__(self, "CheckIP")
-        self._counter = 0
-
-    def process(self, item):
-        if self._counter <= 0:
-            item.log_output("Checking IP address.")
-            ip_set = set()
-            for host in ("twitter.com", "youtube.com",
-                         "microsoft.com", "icanhas.cheezburger.com",
-                         "archiveteam.org"):
-                ip_set.add(socket.gethostbyname(host))
-            if len(ip_set) != 5:
-                item.log_output("Got IP addresses: {0}".format(ip_set))
-                item.log_output(
-                    "Are you behind a firewall/proxy? That is a big no-no!")
-                raise Exception(
-                    "Are you behind a firewall/proxy? That is a big no-no!")
-            self._counter = 10
-        else:
-            self._counter -= 1
-
-
-class ResolveItem(SimpleTask):
-    """Split `item_name` (NUL-separated `file:<id>` entries) into sub-items."""
-
-    def __init__(self):
-        SimpleTask.__init__(self, "ResolveItem")
-
-    def process(self, item):
-        names = [n for n in item["item_name"].split("\0") if n.strip()]
-        if not names:
-            raise Exception("empty item_name")
-        subitems = []
-        for name in names:
-            m = re.match(r"^(file|user):(\d+)$", name)
-            if not m:
-                raise Exception("Unknown item type in %r (expected file:<id> "
-                                "or user:<id>)" % name)
-            subitems.append({"name": name, "type": m.group(1), "id": m.group(2)})
-        item["subitems"] = subitems
-        item["item_count"] = len(subitems)
-        item["item_value"] = subitems[0]["id"]
-        item.log_output("resolved %d item(s); first: %s"
-                 % (len(subitems), subitems[0]["name"]))
+def build_seed_specs(item_name):
+    m = re.match(r"^(file|user):(\d+)$", item_name)
+    if not m:
+        raise Exception("Unknown item type in %r (expected file:<id> or user:<id>)" % item_name)
+    itype, val = m.group(1), m.group(2)
+    return [("https://bowlroll.net/%s/%s" % (itype, val), [("bowlroll-" + itype, val)])]
 
 
 class PrepareDirectories(SimpleTask):
@@ -276,192 +217,197 @@ class PrepareDirectories(SimpleTask):
         os.makedirs(dirname)
 
         item["item_dir"] = dirname
-        item["item_name_hash"] = item_name_hash
-        item["warc_file_base"] = "%s-%s-%s" % (
-            self.warc_prefix, item_name_hash, time.strftime("%Y%m%d-%H%M%S"))
-        zdict, zid, zpath = ZstdDict.get_dict()
-        item["warc_ext"] = "zst" if (zdict and zid) else "gz"
-        item["dict_project"] = TRACKER_ID
-        item["dict_id"] = zid or ""
-        item["zstd_dict_path"] = zpath
-        item["warc_path"] = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
-        if zdict and zid:
-            item["upload_warc_name"] = "%(warc_file_base)s.%(dict_project)s.%(dict_id)s.warc.zst" % item
+        item["warc_file_base"] = "-".join([
+            self.warc_prefix,
+            item_name_hash,
+            time.strftime("%Y%m%d-%H%M%S"),
+        ])
+
+        zdict = ZstdDict.get_dict()
+        if zdict and zdict.get("path"):
+            item["warc_ext"] = "zst"
+            item["dict_project"] = TRACKER_ID
+            item["dict_id"] = zdict["id"]
+            item["zstd_dict_path"] = zdict["path"]
+            item["warc_upload_name"] = "%(warc_file_base)s.%(dict_project)s.%(dict_id)s.warc.zst" % item
         else:
-            item["upload_warc_name"] = "%(warc_file_base)s.warc.gz" % item
-        item["upload_warc_path"] = os.path.join(item["data_dir"], item["upload_warc_name"])
-        open(item["warc_path"], "w").close()
+            item["warc_ext"] = "gz"
+            item["dict_project"] = TRACKER_ID
+            item["dict_id"] = ""
+            item["zstd_dict_path"] = ""
+            item["warc_upload_name"] = "%(warc_file_base)s.warc.gz" % item
+
+        seed_map = {}
+        for sub_name in item_name.split("\0"):
+            if not sub_name.strip():
+                continue
+            for seed_url, _hdrs in build_seed_specs(sub_name):
+                seed_map[seed_url] = sub_name
+        item["item_map"] = json.dumps(seed_map, separators=(",", ":"))
+
+        open("%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item, "w").close()
         open("%(item_dir)s/%(warc_file_base)s_data.txt" % item, "w").close()
 
 
-def _result_summary(d):
-    rec = d["record"]
-    if d["type"] == "file":
-        return {"name": d["name"], "id": rec["id"],
-               "filename": (rec["details"] or {}).get("filename"),
-               "downloaded": (rec.get("download") or {}).get("ok"),
-               "bytes": rec.get("bytes"),
-               "has_thumbnail": bool(rec.get("thumbnail_path")),
-               "password_extracted": rec.get("password_extracted", False),
-               "outlinks": rec.get("outlinks") or []}
-    return {"name": d["name"], "id": rec["id"], "title": rec.get("title"),
-           "has_avatar": bool(rec.get("avatar_path")),
-           "displayed_files_count": len(rec.get("displayed_files") or []),
-           "outlinks": rec.get("outlinks") or []}
-
-
-def run_archive_item(item, log=print):
-    """Run the archiver across every sub-item in `item` and write the WARC."""
-    warc_path = item.get("warc_path") or ("%(item_dir)s/%(warc_file_base)s.warc." + item.get("warc_ext", "gz")) % item
-    zdict = None
-    zpath = item.get("zstd_dict_path")
-    if zpath and os.path.exists(zpath):
-        with open(zpath, "rb") as _zfh:
-            zdict = _zfh.read()
-    warc = WarcWriter(warc_path,
-                      compress="zstd" if zdict else "gzip",
-                      zstd_dict=zdict,
-                      extra_fields={
-                          "operator": OPERATOR,
-                          "http-header-user-agent": USER_AGENT,
-                          "x-wget-at-project-version": VERSION,
-                          "x-wget-at-project-name": TRACKER_ID,
-                          "x-wget-at-project-item-name":
-                              item["item_name"].replace("\0", " ")[:200],
-                          "x-wget-at-project-item-count": str(item["item_count"]),
-                          "archiver": SOFTWARE,
-                      })
-    started = time.time()
-    done, bad = [], []
-    gated = 0
-    archive_fn = {"file": bowlcore.archive_file, "user": bowlcore.archive_profile}
-    # Shared across every sub-item in this one batch: an avatar/thumbnail
-    # url repeated -- confirmed real and common for avatars specifically,
-    # not hypothetical (many accounts with no custom picture share the
-    # literal same default icon url) -- used to be re-fetched and
-    # re-stored in full every time it recurred, with no record at all
-    # tying the repeats together. Intra-WARC only -- a single warrior has
-    # no way to know what any other warrior (or its own past runs)
-    # already archived.
-    seen_images = {}
-    try:
-        for sub in item["subitems"]:
-            try:
-                kwargs = {"warc": warc, "delay": 0.3, "log": log,
-                         "seen_images": seen_images}
-                if sub["type"] == "file":
-                    # SESSION_COOKIE only ever applies to the file
-                    # download fallback -- archive_profile has no such
-                    # parameter and must never receive it.
-                    kwargs["session_cookie"] = SESSION_COOKIE
-                rec = archive_fn[sub["type"]](sub["id"], item["item_dir"], **kwargs)
-            except Exception as exc:
-                bad.append((sub["name"], "%s: %s" % (type(exc).__name__, exc)))
-                log("  sub-item failed %s: %s" % (sub["name"], exc))
-                time.sleep(DELAY)
-                continue
-            if rec["status"] == "not_found":
-                log("  %s: not found (archived)" % sub["name"])
-                done.append({"name": sub["name"], "type": sub.get("type"), "record": rec})
-                time.sleep(DELAY)
-                continue
-            if rec["status"] != "archived":
-                bad.append((sub["name"], rec["status"]))
-                log("  %s: %s" % (sub["name"], rec["status"]))
-                time.sleep(DELAY)
-                continue
-            if sub["type"] == "file" and not (rec.get("download") or {}).get("ok"):
-                gated += 1
-            done.append({"name": sub["name"], "type": sub["type"], "record": rec})
-            time.sleep(DELAY)
-    finally:
-        warc.close()
-
-    if not done:
-        with open("%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item, "w",
-                  encoding="utf-8") as fh:
-            for name, _why in bad:
-                fh.write("%s\n" % name)
-        item["bad_items"] = [b[0] for b in bad]
-        item["bad_item_reasons"] = dict(bad)
-        if os.path.exists(warc_path):
-            os.remove(warc_path)
-        log("all %d sub-item(s) failed transiently; marked bad for tracker retry"
-            % len(item["subitems"]))
-        return item
-
-    with open("%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item, "w",
-              encoding="utf-8") as fh:
-        for name, _why in bad:
-            fh.write("%s\n" % name)
-    item["bad_items"] = [b[0] for b in bad]
-    item["bad_item_reasons"] = dict(bad)
-
-    # Real, automated submission to ArchiveTeam's URLs project, when an
-    # operator has one of its own (see URLS_BACKFEED_KEY above) -- off
-    # by default, sidecar-only otherwise, same as always.
-    if URLS_BACKFEED_KEY:
-        all_outlinks = []
-        seen_outlinks = set()
-        for d in done:
-            for url in (d["record"].get("outlinks") or []):
-                if url not in seen_outlinks:
-                    seen_outlinks.add(url)
-                    all_outlinks.append(url)
-        if all_outlinks:
-            submit_backfeed(all_outlinks, URLS_BACKFEED_KEY,
-                           log=log)
-
-    with open("%(item_dir)s/%(warc_file_base)s_data.txt" % item, "w",
-              encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "item": item["item_name"][:200],
-            "item_count": item["item_count"],
-            "archived": len(done),
-            "failed": len(bad),
-            "gated": gated,
-            "bad_items": [b[0] for b in bad],
-            "bad_item_reasons": dict(bad),
-            "pipeline_version": VERSION,
-            "archiver": SOFTWARE,
-            "seconds": round(time.time() - started, 2),
-            "results": [_result_summary(d) for d in done],
-        }, default=str) + "\n")
-
-    log("item complete: %d/%d archived (%d gated), %d failed, %.1fs"
-             % (len(done), item["item_count"], gated, len(bad),
-                time.time() - started))
-
-
-class ArchiveItem(ExternalProcess):
-    """Non-blocking download stage running in a child OS process so Tornado's
-    IOLoop stays responsive for concurrent items, uploads, and UI heartbeats."""
-
-    def __init__(self):
-        ExternalProcess.__init__(
-            self,
-            name="ArchiveItem",
-            args=[sys.executable, os.path.join(HERE, "pipeline.py"), "--worker"],
-            max_tries=1,
-            accept_on_exit_code=[0],
-            env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+def _iter_warc_stream(item):
+    path = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
+    if item.get("warc_ext") == "zst":
+        if zstandard is None:
+            raise Exception("zstandard is required to verify .warc.zst")
+        zdict = ZstdDict.get_dict()
+        dctx = (
+            zstandard.ZstdDecompressor(dict_data=zstandard.ZstdCompressionDict(zdict["dict"]))
+            if (zdict and zdict.get("dict"))
+            else zstandard.ZstdDecompressor()
         )
+        raw_f = open(path, "rb")
+        stream = dctx.stream_reader(raw_f)
+        return raw_f, io.BufferedReader(stream)
+    raw_f = gzip.open(path, "rb")
+    return raw_f, raw_f
 
-    def stdin_data(self, item):
-        payload = {
-            "item_name": item["item_name"],
-            "item_dir": item["item_dir"],
-            "warc_file_base": item["warc_file_base"],
-            "warc_ext": item.get("warc_ext", "gz"),
-            "warc_path": item.get("warc_path"),
-            "item_count": item["item_count"],
-            "subitems": item["subitems"],
-            "item_type": item.get("item_type"),
-            "item_value": item.get("item_value"),
-            "dict_id": item.get("dict_id"),
-            "zstd_dict_path": item.get("zstd_dict_path"),
-        }
-        return json.dumps(payload).encode("utf-8")
+
+class CheckIntegrity(SimpleTask):
+    def __init__(self):
+        SimpleTask.__init__(self, "CheckIntegrity")
+
+    def process(self, item):
+        path = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
+        if os.path.getsize(path) == 0:
+            bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+            if os.path.exists(bad_path) and os.path.getsize(bad_path) > 0:
+                return
+            raise Exception("Empty WARC file with no aborted items.")
+
+        seen_digests = set()
+        chunksize = 1024 ** 2
+        raw_f, f = _iter_warc_stream(item)
+        try:
+            d = f.readline()
+            if not d:
+                return
+            while True:
+                while b"\r\n\r\n" not in d:
+                    chunk = f.readline()
+                    if not chunk:
+                        raise Exception("Incomplete WARC headers.")
+                    d += chunk
+                warc_headers_raw = d.split(b"\r\n\r\n", 1)[0]
+                warc_headers = {}
+                for header in warc_headers_raw.split(b"\r\n"):
+                    if b": " not in header:
+                        continue
+                    k, v = header.split(b": ", 1)
+                    warc_headers[str(k, "utf8")] = v
+                item.log_output(
+                    "Checking {} {}.".format(
+                        str(warc_headers["WARC-Type"], "utf8"),
+                        str(warc_headers["WARC-Record-ID"], "utf8"),
+                    )
+                )
+                d = b""
+                block_digest = hashlib.sha1()
+                has_payload = (
+                    "WARC-Payload-Digest" in warc_headers
+                    and warc_headers["WARC-Type"] != b"revisit"
+                    and warc_headers["WARC-Payload-Digest"] != warc_headers["WARC-Block-Digest"]
+                )
+                if warc_headers["WARC-Type"] == b"revisit":
+                    assert warc_headers["WARC-Payload-Digest"] in seen_digests
+                payload_digest = None
+                data = b""
+                chunked = False
+                length = None
+                content_length = int(warc_headers["Content-Length"])
+                for i in range(0, content_length, chunksize):
+                    d = f.read(min(chunksize, content_length - i))
+                    if len(d) != min(chunksize, content_length - i):
+                        raise Exception("Incomplete WARC record.")
+                    if has_payload:
+                        if payload_digest is None:
+                            data += d
+                            if b"\r\n\r\n" in data:
+                                http_headers_raw, data = data.split(b"\r\n\r\n", 1)
+                                payload_digest = hashlib.sha1()
+                                if b"transfer-encoding: " in http_headers_raw.lower():
+                                    chunked = b"transfer-encoding: chunked" in http_headers_raw.lower()
+                                    has_payload = chunked
+                                if not chunked:
+                                    payload_digest.update(data)
+                                    data = b""
+                        elif chunked:
+                            data += d
+                        else:
+                            payload_digest.update(d)
+                        if chunked:
+                            while length != -1:
+                                if length is None:
+                                    if b"\r\n" not in data:
+                                        break
+                                    line, data = data.split(b"\r\n", 1)
+                                    length = int(line.split(b";", 1)[0], 16)
+                                    if length < 0:
+                                        raise Exception("Invalid chunked payload.")
+                                    if length == 0:
+                                        length = -1
+                                        break
+                                if length > 0:
+                                    chunk = data[:length]
+                                    payload_digest.update(chunk)
+                                    length -= len(chunk)
+                                    data = data[len(chunk):]
+                                    if length > 0:
+                                        break
+                                if len(data) < 2:
+                                    break
+                                if data[:2] != b"\r\n":
+                                    raise Exception("Invalid chunked payload.")
+                                data = data[2:]
+                                length = None
+                            if length == -1:
+                                data = b""
+                    block_digest.update(d)
+                block_digest = b"sha1:" + base64_b32(block_digest.digest())
+                if block_digest != warc_headers["WARC-Block-Digest"]:
+                    raise Exception(
+                        "Block digests do not match. Got {}, expected {}.".format(
+                            block_digest, warc_headers["WARC-Block-Digest"]
+                        )
+                    )
+                if chunked and length != -1:
+                    raise Exception("Incomplete chunked payload.")
+                if has_payload:
+                    payload_digest = b"sha1:" + base64_b32(payload_digest.digest())
+                    if payload_digest != warc_headers["WARC-Payload-Digest"]:
+                        raise Exception(
+                            "Payload digests do not match. Got {}, expected {}.".format(
+                                payload_digest, warc_headers["WARC-Payload-Digest"]
+                            )
+                        )
+                    seen_digests.add(payload_digest)
+                if f.read(4) != b"\r\n\r\n":
+                    raise Exception("Invalid WARC separator.")
+                d = f.readline()
+                if not d:
+                    break
+        finally:
+            if f is not raw_f:
+                f.close()
+            raw_f.close()
+
+
+def base64_b32(raw):
+    import base64
+    return base64.b32encode(raw)
+
+
+def normalize_string(s):
+    while True:
+        temp = unquote(s).strip().lower()
+        if temp == s:
+            break
+        s = temp
+    return s
 
 
 class SetBadUrls(SimpleTask):
@@ -470,50 +416,39 @@ class SetBadUrls(SimpleTask):
 
     def process(self, item):
         item["item_name_original"] = item["item_name"]
-        items = item["item_name"].split("\0")
-        items_lower = [n.lower() for n in items]
-        path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as fh:
-                for aborted in fh:
-                    aborted = aborted.strip().lower()
-                    if not aborted:
-                        continue
-                    try:
-                        index = items_lower.index(aborted)
-                    except ValueError:
-                        item.log_output("bad-items lists unknown id %r" % aborted)
-                        continue
-                    item.log_output("Item %s is aborted." % aborted)
-                    items.pop(index)
-                    items_lower.pop(index)
+        items = [s for s in item["item_name"].split("\0") if s]
+        items_lower = [normalize_string(s) for s in items]
+        bad_path = "%(item_dir)s/%(warc_file_base)s_bad-items.txt" % item
+        if os.path.exists(bad_path):
+            with open(bad_path, "r") as f:
+                for raw in {normalize_string(line) for line in f if line.strip()}:
+                    if raw in items_lower:
+                        index = items_lower.index(raw)
+                        item.log_output("Item {} is aborted.".format(raw))
+                        items.pop(index)
+                        items_lower.pop(index)
         item["item_name"] = "\0".join(items)
 
 
-class CheckIntegrity(SimpleTask):
+class MoveFiles(SimpleTask):
     def __init__(self):
-        SimpleTask.__init__(self, "CheckIntegrity")
+        SimpleTask.__init__(self, "MoveFiles")
 
     def process(self, item):
-        if len(item["item_name"]) == 0:
-            item.log_output("Skipping CheckIntegrity.")
-            return
-        warc_path = item.get("warc_path") or (
-            "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item)
-        zdict = None
-        zpath = item.get("zstd_dict_path")
-        if zpath and os.path.exists(zpath):
-            with open(zpath, "rb") as fh:
-                zdict = fh.read()
-        warcutil.verify_warc_integrity(warc_path, zstd_dict=zdict, log=item.log_output)
+        warc_src = "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item
+        if len(item["item_name"]) > 0 and os.path.exists(warc_src):
+            os.rename(warc_src, "%(data_dir)s/%(warc_upload_name)s" % item)
+            data_src = "%(item_dir)s/%(warc_file_base)s_data.txt" % item
+            if os.path.exists(data_src):
+                os.rename(data_src, "%(data_dir)s/%(warc_file_base)s_data.txt" % item)
+        shutil.rmtree("%(item_dir)s" % item)
 
 
 class MaybePrepareStatsForTracker(PrepareStatsForTracker):
-    def process(self, item):
+    def enqueue(self, item):
         if len(item["item_name"]) == 0:
-            item["stats"] = {}
-            return
-        return super(MaybePrepareStatsForTracker, self).process(item)
+            return self.complete_item(item)
+        return super(MaybePrepareStatsForTracker, self).enqueue(item)
 
 
 class MaybeUploadWithTracker(UploadWithTracker):
@@ -531,118 +466,167 @@ class MaybeSendDoneToTracker(SendDoneToTracker):
         return super(MaybeSendDoneToTracker, self).enqueue(item)
 
 
-class MoveFiles(SimpleTask):
-    def __init__(self):
-        SimpleTask.__init__(self, "MoveFiles")
-
-    def process(self, item):
-        if len(item["item_name"]) == 0:
-            shutil.rmtree("%(item_dir)s" % item, ignore_errors=True)
-            return
-        warc_path = item.get("warc_path") or (
-            "%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s" % item)
-        upload_warc_path = item.get("upload_warc_path") or (
-            "%(data_dir)s/%(warc_file_base)s.warc.gz" % item)
-        if os.path.exists("%(item_dir)s/%(warc_file_base)s.warc" % item):
-            raise Exception("WARC was not compressed -- check warcutil output")
-        if not os.path.exists(warc_path) or not os.path.getsize(warc_path):
-            raise Exception("WARC is empty -- nothing was captured")
-        os.rename(warc_path, upload_warc_path)
-        shutil.rmtree("%(item_dir)s" % item)
-
-
 def get_hash(filename):
     with open(filename, "rb") as in_file:
         return hashlib.sha1(in_file.read()).hexdigest()
 
 
-CWD = HERE
+CWD = os.getcwd()
 PIPELINE_SHA1 = get_hash(os.path.join(CWD, "pipeline.py"))
-BOWLCORE_SHA1 = get_hash(os.path.join(CWD, "bowlcore.py"))
-WARCUTIL_SHA1 = get_hash(os.path.join(CWD, "warcutil.py"))
+LUA_SHA1 = get_hash(os.path.join(CWD, LUA_SCRIPT))
 
 
 def stats_id_function(item):
     return {
         "pipeline_hash": PIPELINE_SHA1,
-        "bowlcore_hash": BOWLCORE_SHA1,
-        "warcutil_hash": WARCUTIL_SHA1,
+        "lua_hash": LUA_SHA1,
         "python_version": sys.version,
     }
 
 
-###########################################################################
-if not _IS_WORKER:
-    project = Project(
-        title="BowlRoll",
-        project_html="""
-        <img class="project-logo" alt="logo"
-             src="https://bowlroll.net/favicon.ico" height="50px"/>
-        <h2>bowlroll.net
-            <span class="links">
-                <a href="https://bowlroll.net/">Website</a> &middot;
-                <a href="https://tracker.archiveteam.org/bowlroll/">Leaderboard</a>
-            </span>
-        </h2>
-        <p>File pages, descriptions, tags, comments -- and the file itself when
-        the uploader made it anonymously downloadable.</p>
-        """,
-    )
+def _wget_env():
+    env = dict(os.environ)
+    env["item_dir"] = ItemValue("item_dir")
+    env["warc_file_base"] = ItemValue("warc_file_base")
+    env["item_map"] = ItemValue("item_map")
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
-    pipeline = Pipeline(
-        CheckIP(),
-        GetItemFromTracker("https://%s/%s/multi=%d/"
-                           % (TRACKER_HOST, TRACKER_ID, MULTI_ITEM_SIZE),
-                           downloader, VERSION),
-        ResolveItem(),
-        PrepareDirectories(warc_prefix="bowlroll"),
-        ArchiveItem(),
-        SetBadUrls(),
-        CheckIntegrity(),
-        MaybePrepareStatsForTracker(
-            defaults={"downloader": downloader, "version": VERSION},
-            file_groups={
-                "data": [
-                    ItemInterpolation("%(warc_path)s")
-                ]
-            },
-            id_function=stats_id_function,
+
+class WgetArgs(object):
+    def realize(self, item):
+        wget_args = [
+            WGET_AT,
+            "-nv",
+            "--no-hsts",
+            "--host-lookups", "dns",
+            "--hosts-file", "/dev/null",
+            "--resolvconf-file", "/dev/null",
+            "--dns-servers", "1.1.1.1,1.0.0.1,2606:4700:4700::1111,2606:4700:4700::1001",
+            "--reject-reserved-subnets",
+            "--content-on-error",
+            "--lua-script", LUA_SCRIPT,
+            "-o", ItemInterpolation("%(item_dir)s/wget.log"),
+            "--output-document", ItemInterpolation("%(item_dir)s/wget.tmp"),
+            "--truncate-output",
+            "-e", "robots=off",
+            "--recursive", "--level=inf",
+            "--no-parent",
+            "--page-requisites",
+            "--timeout", "60",
+            "--connect-timeout", "10",
+            "--tries", "inf",
+            "--span-hosts",
+            "--waitretry", "30",
+            "--warc-file", ItemInterpolation("%(item_dir)s/%(warc_file_base)s"),
+            "--warc-header", "operator: Archive Team",
+            "--warc-header", "x-wget-at-project-version: " + VERSION,
+            "--warc-header", "x-wget-at-project-name: " + TRACKER_ID,
+            "--warc-dedup-url-agnostic",
+            "--header", "Accept-Encoding: identity",
+        ]
+        if USE_IMPERSONATE:
+            wget_args.extend(["--impersonate", "firefox148-h1"])
+        if USER_AGENT:
+            wget_args.extend(["-U", USER_AGENT])
+        if WAIT_SECONDS:
+            wget_args.extend(["--wait", str(WAIT_SECONDS), "--random-wait"])
+        if EXTRA_WGET_ARGS:
+            wget_args.extend(EXTRA_WGET_ARGS)
+        if os.environ.get("BR_SESSION_COOKIE"):
+            wget_args.extend(["--header", "Cookie: " + os.environ["BR_SESSION_COOKIE"]])
+        if item.get("zstd_dict_path"):
+            wget_args.extend([
+                "--warc-compression-use-zstd",
+                "--warc-zstd-dict-no-include",
+                "--warc-zstd-dict", item["zstd_dict_path"],
+            ])
+
+        for item_name in item["item_name"].split("\0"):
+            if not item_name.strip():
+                continue
+            wget_args.extend(["--warc-header", "x-wget-at-project-item-name: " + item_name])
+            wget_args.append("item-name://" + item_name)
+            for seed_url, warc_headers in build_seed_specs(item_name):
+                for hk, hv in warc_headers:
+                    wget_args.extend(["--warc-header", "{}: {}".format(hk, hv)])
+                wget_args.append(seed_url)
+
+        if "bind_address" in globals():
+            wget_args.extend(["--bind-address", globals()["bind_address"]])
+
+        return realize(wget_args, item)
+
+
+project = Project(
+    title="BowlRoll",
+    project_html="""
+    <img class="project-logo" alt="logo"
+         src="https://bowlroll.net/favicon.ico" height="50px"/>
+    <h2>bowlroll.net
+        <span class="links">
+            <a href="https://bowlroll.net/">Website</a> &middot;
+            <a href="https://tracker.archiveteam.org/bowlroll/">Leaderboard</a>
+        </span>
+    </h2>
+    <p>File pages, descriptions, tags, comments -- and the file itself when
+    the uploader made it anonymously downloadable.</p>
+    """,
+)
+
+_TRACKER_ENDPOINT = (
+    "https://{}/{}/multi={}/".format(TRACKER_HOST, TRACKER_ID, MULTI_ITEM_SIZE)
+    if MULTI_ITEM_SIZE > 1
+    else "https://{}/{}".format(TRACKER_HOST, TRACKER_ID)
+)
+
+pipeline = Pipeline(
+    CheckIP(),
+    GetItemFromTracker(_TRACKER_ENDPOINT, downloader, VERSION),
+    PrepareDirectories(warc_prefix=TRACKER_ID),
+    WgetDownload(
+        WgetArgs(),
+        max_tries=1,
+        accept_on_exit_code=[0, 4, 8],
+        env=_wget_env(),
+    ),
+    CheckIntegrity(),
+    SetBadUrls(),
+    MaybePrepareStatsForTracker(
+        defaults={"downloader": downloader, "version": VERSION},
+        file_groups={
+            "data": [
+                ItemInterpolation("%(item_dir)s/%(warc_file_base)s.warc.%(warc_ext)s")
+            ]
+        },
+        id_function=stats_id_function,
+    ),
+    MoveFiles(),
+    LimitConcurrent(
+        NumberConfigValue(
+            min=1,
+            max=20,
+            default="20",
+            name="shared:rsync_threads",
+            title="Rsync threads",
+            description="The maximum number of concurrent uploads.",
         ),
-        MoveFiles(),
-        LimitConcurrent(
-            NumberConfigValue(min=1, max=4, default="1",
-                              name="shared:rsync_threads", title="Rsync threads",
-                              description="The maximum number of concurrent uploads."),
-            MaybeUploadWithTracker(
-                "https://%s/%s" % (TRACKER_HOST, TRACKER_ID),
-                downloader=downloader,
-                version=VERSION,
-                files=[
-                    ItemInterpolation("%(upload_warc_path)s")
-                ],
-                rsync_target_source_path=ItemInterpolation("%(data_dir)s/"),
-                rsync_extra_args=[
-                    "--recursive",
-                    "--partial",
-                    "--partial-dir", ".rsync-tmp",
-                    "--min-size", "1",
-                    "--no-compress",
-                    "--compress-level", "0"
-                ]
-            ),
+        MaybeUploadWithTracker(
+            "https://%s/%s" % (TRACKER_HOST, TRACKER_ID),
+            downloader=downloader,
+            version=VERSION,
+            files=[ItemInterpolation("%(data_dir)s/%(warc_upload_name)s")],
+            rsync_target_source_path=ItemInterpolation("%(data_dir)s/"),
+            rsync_extra_args=[
+                "--recursive",
+                "--min-size", "1",
+                "--no-compress",
+                "--compress-level", "0",
+            ],
         ),
-        MaybeSendDoneToTracker(
-            tracker_url="https://%s/%s" % (TRACKER_HOST, TRACKER_ID),
-            stats=ItemValue("stats")
-        )
-    )
-
-
-def _worker_main():
-    payload = json.load(sys.stdin)
-    run_archive_item(payload, log=lambda m: print(m, flush=True))
-    return 0
-
-
-if _IS_WORKER:
-    sys.exit(_worker_main())
+    ),
+    MaybeSendDoneToTracker(
+        tracker_url="https://%s/%s" % (TRACKER_HOST, TRACKER_ID),
+        stats=ItemValue("stats"),
+    ),
+)

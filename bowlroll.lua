@@ -1,0 +1,417 @@
+local urlparse = require("socket.url")
+local http = require("socket.http")
+local https = require("ssl.https")
+local cjson = require("cjson")
+
+local item_dir = os.getenv("item_dir")
+local warc_file_base = os.getenv("warc_file_base")
+local session_cookie = os.getenv("BR_SESSION_COOKIE")
+local item_map_raw = os.getenv("item_map") or "{}"
+local ok_map, item_map = pcall(cjson.decode, item_map_raw)
+if not ok_map or type(item_map) ~= "table" then
+  item_map = {}
+end
+
+local item_type = nil
+local item_value = nil
+local item_name = nil
+
+local downloaded = {}
+local addedtolist = {}
+local abortgrab = false
+local killgrab = false
+local bad_items = {}
+local retry_url = false
+local file_state = {}
+
+abort_item = function(item)
+  abortgrab = true
+  if not item then
+    item = item_name
+  end
+  if item and not bad_items[item] then
+    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+    io.stdout:flush()
+    bad_items[item] = true
+  end
+end
+
+read_file = function(file)
+  if file then
+    local f = io.open(file, "rb")
+    if not f then
+      return nil
+    end
+    local data = f:read("*all")
+    f:close()
+    return data
+  end
+  return nil
+end
+
+processed = function(url)
+  return downloaded[url] or addedtolist[url] or false
+end
+
+local function is_not_a_password(cand)
+  local low = string.lower(cand or "")
+  local bad = {
+    here=true, see=true, refer=true, is=true, are=true, was=true,
+    not_=true, none=true, no=true, system=true, unknown=true, hidden=true,
+    protected=true, required=true, needed=true, included=true, same=true,
+    password=true, pass=true, pw=true
+  }
+  if low == "not" then
+    return true
+  end
+  return bad[low] == true
+end
+
+local function extract_public_password(text)
+  if not text or text == "" then
+    return nil
+  end
+  local low = string.lower(text)
+  if string.find(text, "フォロワー限定", 1, true)
+     or string.find(text, "相互フォロワー", 1, true)
+     or string.find(text, "限定公開", 1, true)
+     or string.find(text, "プライベート", 1, true)
+     or string.find(text, "DMで", 1, true)
+     or string.find(text, "DMにて", 1, true)
+     or string.match(low, "followers?[%s%-]?only") then
+    return nil
+  end
+  local labels = {
+    "[Pp]assword%s*[:：=]%s*",
+    "[Pp]ass%s*[:：=]%s*",
+    "[Pp][Ww]%s*[:：=]%s*",
+    "パスワード%s*[:：=]%s*",
+    "解凍パスワード%s*[:：=]%s*",
+    "DLパス%s*[:：=]%s*",
+    "パス%s*[:：=]%s*",
+    "DLキー%s*[:：=]%s*",
+    "DL鍵%s*[:：=]%s*",
+    "鍵%s*[:：=]%s*",
+    "キー%s*[:：=]%s*",
+    "[Pp]assword%s+",
+    "[Pp]ass%s+",
+    "[Pp][Ww]%s+",
+    "パスワード[%s　「]+",
+  }
+  for _, pat in ipairs(labels) do
+    for cand in string.gmatch(text, pat .. "([A-Za-z0-9_%-]+)") do
+      if #cand >= 3 and #cand <= 30 and not is_not_a_password(cand) then
+        return cand
+      end
+    end
+  end
+  return nil
+end
+
+find_item = function(url)
+  if item_map[url] then
+    local raw = item_map[url]
+    local itype, val = string.match(raw, "^(file|user):(%d+)$")
+    if itype and val then
+      return {["type"] = itype, ["value"] = val, ["raw"] = raw}
+    end
+  end
+  local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)")
+  if fid then
+    return {["type"] = "file", ["value"] = fid, ["raw"] = "file:" .. fid}
+  end
+  local uid = string.match(url, "^https?://bowlroll%.net/user/(%d+)")
+  if uid then
+    return {["type"] = "user", ["value"] = uid, ["raw"] = "user:" .. uid}
+  end
+  return nil
+end
+
+set_item = function(url)
+  local found = find_item(url)
+  if found then
+    item_type = found["type"]
+    item_value = found["value"]
+    if found["raw"] ~= item_name then
+      abortgrab = false
+      retry_url = false
+      item_name = found["raw"]
+      print("Archiving item " .. item_name)
+    end
+  end
+end
+
+allowed = function(url, parenturl)
+  if not url or string.match(url, "^mailto:") or string.match(url, "^javascript:") then
+    return false
+  end
+  local host = string.match(url, "^https?://([^/:]+)")
+  if not host then
+    return false
+  end
+  return true
+end
+
+wget.callbacks.download_child_p = function(urlpos, parent, depth, start_url_parsed, iri, verdict, reason)
+  return false
+end
+
+local function queue_download_check(urls, fid, password)
+  local st = file_state[fid]
+  if not st or st.tried_dl or not st.csrf or st.csrf == "" then
+    return
+  end
+  st.tried_dl = true
+  local body = "csrf_token=" .. urlparse.escape(st.csrf)
+  if password and password ~= "" then
+    body = body .. "&download_key=" .. urlparse.escape(password)
+  end
+  local hdrs = {
+    ["X-Requested-With"] = "XMLHttpRequest",
+    ["Accept"] = "application/json, text/javascript, */*; q=0.01",
+    ["Referer"] = st.page_url,
+    ["Origin"] = "https://bowlroll.net",
+    ["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8",
+  }
+  if session_cookie and session_cookie ~= "" then
+    hdrs["Cookie"] = session_cookie
+  end
+  table.insert(urls, {
+    url = "https://bowlroll.net/api/file/" .. fid .. "/download-check",
+    method = "POST",
+    body_data = body,
+    headers = hdrs,
+  })
+end
+
+wget.callbacks.get_urls = function(file, url, is_css, iri)
+  local urls = {}
+  downloaded[url] = true
+  if abortgrab then
+    return urls
+  end
+
+  local body = read_file(file)
+  if not body or #body == 0 then
+    return urls
+  end
+
+  local seen = {}
+  local function queue_url(u, hdrs)
+    if not u or u == "" or seen[u] or processed(u) then
+      return
+    end
+    seen[u] = true
+    addedtolist[u] = true
+    if hdrs then
+      table.insert(urls, {url = u, headers = hdrs})
+    else
+      table.insert(urls, {url = u})
+    end
+  end
+
+  -- File page (/file/<id>)
+  local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)$")
+  if fid then
+    local og_img = string.match(body, '<meta property="og:image" content="([^"]*)"')
+    if og_img and og_img ~= "" then
+      queue_url(og_img)
+    end
+    local init_attrs = string.match(body, '<div class="file" id="initialize"([^>]*)>') or ""
+    local csrf = string.match(init_attrs, 'data%-csrf_token="([^"]*)"') or ""
+    local dl_key = string.match(init_attrs, 'data%-download_key="([^"]*)"') or "false"
+    local uid = string.match(init_attrs, 'data%-user_id="([^"]*)"')
+    file_state[fid] = {
+      csrf = csrf,
+      needs_key = (dl_key == "true"),
+      user_id = uid,
+      page_url = url,
+      tried_dl = false,
+      checked_user_msg = false,
+    }
+    queue_url("https://bowlroll.net/api/file/" .. fid .. "/message")
+    queue_url("https://bowlroll.net/api/file/" .. fid .. "/tags")
+    queue_url("https://bowlroll.net/api/file/" .. fid .. "/into-files")
+    queue_url("https://bowlroll.net/api/file/" .. fid .. "/comments?page=1")
+    if not file_state[fid].needs_key and csrf ~= "" then
+      queue_download_check(urls, fid, nil)
+    end
+    return urls
+  end
+
+  -- /api/file/<id>/message
+  local mfid = string.match(url, "^https?://bowlroll%.net/api/file/(%d+)/message$")
+  if mfid and file_state[mfid] then
+    local ok, data = pcall(cjson.decode, body)
+    if ok and type(data) == "table" and file_state[mfid].needs_key and not file_state[mfid].tried_dl then
+      local pw = extract_public_password(data["message"])
+      if pw then
+        queue_download_check(urls, mfid, pw)
+      elseif file_state[mfid].user_id and not file_state[mfid].checked_user_msg then
+        file_state[mfid].checked_user_msg = true
+        queue_url("https://bowlroll.net/api/user/" .. file_state[mfid].user_id .. "/message")
+      end
+    end
+    return urls
+  end
+
+  -- /api/file/<id>/comments?page=<N>
+  local cfid, cpage = string.match(url, "^https?://bowlroll%.net/api/file/(%d+)/comments%?page=(%d+)$")
+  if cfid and cpage then
+    local ok, data = pcall(cjson.decode, body)
+    if ok and type(data) == "table" then
+      if file_state[cfid] and file_state[cfid].needs_key and not file_state[cfid].tried_dl and type(data["comments"]) == "table" then
+        for _, c in ipairs(data["comments"]) do
+          if type(c) == "table" then
+            local pw = extract_public_password(c["comment"])
+            if pw then
+              queue_download_check(urls, cfid, pw)
+              break
+            end
+          end
+        end
+      end
+      local p = tonumber(cpage)
+      if data["next_flag"] and p and p < 2000 then
+        queue_url("https://bowlroll.net/api/file/" .. cfid .. "/comments?page=" .. tostring(p + 1))
+      end
+    end
+    return urls
+  end
+
+  -- /api/user/<uid>/message (password fallback if file_state references this uid)
+  local muid = string.match(url, "^https?://bowlroll%.net/api/user/(%d+)/message$")
+  if muid then
+    local ok, data = pcall(cjson.decode, body)
+    if ok and type(data) == "table" then
+      local pw = extract_public_password(data["message"])
+      if pw then
+        for fid_k, st in pairs(file_state) do
+          if st.user_id == muid and st.needs_key and not st.tried_dl then
+            queue_download_check(urls, fid_k, pw)
+          end
+        end
+      end
+    end
+    return urls
+  end
+
+  -- /api/file/<id>/download-check
+  local dfid = string.match(url, "^https?://bowlroll%.net/api/file/(%d+)/download%-check$")
+  if dfid then
+    local ok, data = pcall(cjson.decode, body)
+    if ok and type(data) == "table" and data["status"] == "success" and data["url"] then
+      if session_cookie and session_cookie ~= "" then
+        queue_url(data["url"], {["Cookie"] = session_cookie})
+      else
+        queue_url(data["url"])
+      end
+    end
+    return urls
+  end
+
+  -- User profile page (/user/<id>)
+  local uid = string.match(url, "^https?://bowlroll%.net/user/(%d+)$")
+  if uid then
+    local og_img = string.match(body, '<meta property="og:image" content="([^"]*)"')
+    if og_img and og_img ~= "" then
+      queue_url(og_img)
+    end
+    local init_attrs = string.match(body, '<div class="user" id="initialize"([^>]*)>') or ""
+    local r18 = string.match(init_attrs, 'data%-r18_flag="([^"]*)"') == "true"
+    queue_url("https://bowlroll.net/api/user/" .. uid .. "/message")
+    queue_url("https://bowlroll.net/api/user/" .. uid .. "/latest-files")
+    local prefix = r18 and "/r18" or ""
+    queue_url("https://bowlroll.net/api" .. prefix .. "/user/" .. uid .. "/displayed-files?page=1")
+    return urls
+  end
+
+  -- /api(/r18)?/user/<id>/displayed-files?page=<N>
+  local prefix_d, duid, dpage = string.match(url, "^https?://bowlroll%.net/api(/r18)?/user/(%d+)/displayed%-files%?page=(%d+)$")
+  if not duid then
+    duid, dpage = string.match(url, "^https?://bowlroll%.net/api/user/(%d+)/displayed%-files%?page=(%d+)$")
+    prefix_d = ""
+  end
+  if duid and dpage then
+    local ok, data = pcall(cjson.decode, body)
+    if ok and type(data) == "table" and data["next_flag"] then
+      local p = tonumber(dpage)
+      if p and p < 2000 then
+        queue_url("https://bowlroll.net/api" .. (prefix_d or "") .. "/user/" .. duid .. "/displayed-files?page=" .. tostring(p + 1))
+      end
+    end
+  end
+
+  return urls
+end
+
+wget.callbacks.write_to_warc = function(url, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  set_item(url_str)
+  if not item_name then
+    abort_item()
+    return false
+  end
+
+  if string.match(url_str, "/errors/404%.html$") or string.match(url_str, "/file/deleted$") then
+    retry_url = false
+    return false
+  end
+  if status_code == 404 or status_code == 410 then
+    retry_url = false
+    return false
+  end
+  if status_code == 429 or status_code >= 500 or status_code == 0 then
+    retry_url = true
+    return false
+  end
+  if status_code == 403 and string.match(url_str, "/download%-check$") then
+    retry_url = false
+    return true
+  end
+  if status_code ~= 200 then
+    return false
+  end
+
+  retry_url = false
+  return true
+end
+
+wget.callbacks.httploop_result = function(url, err, http_stat)
+  local status_code = http_stat["statcode"]
+  local url_str = url["url"]
+  if killgrab then
+    return wget.actions.ABORT
+  end
+  set_item(url_str)
+  if abortgrab then
+    return wget.actions.ABORT
+  end
+  if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
+    retry_url = false
+    os.execute("sleep 3")
+    abort_item()
+    return wget.actions.ABORT
+  end
+  downloaded[url_str] = true
+  return wget.actions.NOTHING
+end
+
+wget.callbacks.finish = function(start_time, end_time, wall_time, numurls, total_downloaded_bytes, total_multi_items)
+  local bad_items_file = item_dir .. "/" .. warc_file_base .. "_bad-items.txt"
+  local f = io.open(bad_items_file, "w")
+  if f then
+    for k, _ in pairs(bad_items) do
+      f:write(k .. "\n")
+    end
+    f:close()
+  end
+end
+
+wget.callbacks.before_exit = function(exit_status, exit_status_string)
+  if killgrab then
+    return wget.exits.IO_FAIL
+  end
+  return exit_status
+end

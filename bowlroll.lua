@@ -57,8 +57,19 @@ local function is_not_a_password(cand)
   local low = string.lower(cand or "")
   local bad = {
     here=true, see=true, refer=true, is=true, are=true, was=true,
-    not_=true, none=true, no=true, system=true, unknown=true, hidden=true,
+    none=true, no=true, system=true, unknown=true, hidden=true,
     protected=true, required=true, needed=true, included=true, same=true,
+    given=true, found=true, located=true, written=true,
+    who=true, what=true, when=true, where=true, why=true, how=true, which=true,
+    a=true, an=true, the=true, ["for"]=true, ["and"]=true, ["or"]=true,
+    but=true, nor=true, so=true, yet=true, ["in"]=true, on=true, at=true,
+    to=true, of=true, by=true, with=true, from=true, this=true, that=true,
+    these=true, those=true, it=true, its=true, you=true, your=true, i=true,
+    we=true, they=true, he=true, she=true, him=true, her=true, them=true,
+    his=true, their=true, our=true, my=true, me=true, us=true, ["do"]=true,
+    does=true, did=true, has=true, have=true, had=true, can=true, could=true,
+    will=true, would=true, should=true, must=true, may=true, might=true,
+    shall=true, ["if"]=true, than=true, ["then"]=true, also=true, too=true,
     password=true, pass=true, pw=true
   }
   if low == "not" then
@@ -81,27 +92,32 @@ local function extract_public_password(text)
      or string.match(low, "followers?[%s%-]?only") then
     return nil
   end
+  local seps = { "%s*:%s*", "%s*：%s*", "%s*=%s*", "%s*→%s*" }
+  local colon_prefixes = {
+    "[Pp]assword", "[Pp]ass", "[Pp]@[Ss][Ss]", "[Pp][Ww]",
+    "パスワード", "解凍パスワード", "DLパス", "ダウンロード鍵",
+    "下载密码", "解压密码", "密码", "パス", "DLキー", "DL鍵", "鍵", "キー",
+  }
   local labels = {
-    "[Pp]assword%s*[:：=]%s*",
-    "[Pp]ass%s*[:：=]%s*",
-    "[Pp][Ww]%s*[:：=]%s*",
-    "パスワード%s*[:：=]%s*",
-    "解凍パスワード%s*[:：=]%s*",
-    "DLパス%s*[:：=]%s*",
-    "パス%s*[:：=]%s*",
-    "DLキー%s*[:：=]%s*",
-    "DL鍵%s*[:：=]%s*",
-    "鍵%s*[:：=]%s*",
-    "キー%s*[:：=]%s*",
     "[Pp]assword%s+",
     "[Pp]ass%s+",
     "[Pp][Ww]%s+",
-    "パスワード[%s　「]+",
+    "パスワード%s+",
+    "パスワード　",
+    "パスワード「",
   }
+  for _, pfx in ipairs(colon_prefixes) do
+    for _, sep in ipairs(seps) do
+      table.insert(labels, pfx .. sep)
+    end
+  end
   for _, pat in ipairs(labels) do
-    for cand in string.gmatch(text, pat .. "([A-Za-z0-9_%-]+)") do
+    for _, cand, e_idx in string.gmatch(text, "()" .. pat .. "([A-Za-z0-9_/%-]+)()") do
       if #cand >= 3 and #cand <= 30 and not is_not_a_password(cand) then
-        return cand
+        local tail = string.match(text, "^([^\n]*)", e_idx) or ""
+        if not string.find(tail, "?", 1, true) and not string.find(tail, "？", 1, true) then
+          return cand
+        end
       end
     end
   end

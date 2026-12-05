@@ -149,20 +149,26 @@ local function extract_public_password(text)
 end
 
 find_item = function(url)
-  if item_map[url] then
-    local raw = item_map[url]
-    local itype, val = string.match(raw, "^(file|user):(%d+)$")
-    if itype and val then
+  local raw = item_map[url]
+  if not raw and string.sub(url, 1, 12) == "item-name://" then
+    raw = string.sub(url, 13)
+  end
+  if raw then
+    local itype, val = string.match(raw, "^([^:]+):(%d+)$")
+    if (itype == "file" or itype == "user") and val then
       return {["type"] = itype, ["value"] = val, ["raw"] = raw}
     end
   end
-  local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)")
-  if fid then
-    return {["type"] = "file", ["value"] = fid, ["raw"] = "file:" .. fid}
-  end
-  local uid = string.match(url, "^https?://bowlroll%.net/user/(%d+)")
-  if uid then
-    return {["type"] = "user", ["value"] = uid, ["raw"] = "user:" .. uid}
+  if not item_name then
+    local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)")
+             or string.match(url, "^https?://bowlroll%.net/r18/file/(%d+)")
+    if fid then
+      return {["type"] = "file", ["value"] = fid, ["raw"] = "file:" .. fid}
+    end
+    local uid = string.match(url, "^https?://bowlroll%.net/user/(%d+)")
+    if uid then
+      return {["type"] = "user", ["value"] = uid, ["raw"] = "user:" .. uid}
+    end
   end
   return nil
 end
@@ -251,9 +257,11 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
   end
 
-  -- File page (/file/<id>)
+  -- File page (/file/<id> or /r18/file/<id>)
   local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)$")
+           or string.match(url, "^https?://bowlroll%.net/r18/file/(%d+)$")
   if fid then
+    extract_outlinks(body)
     local og_img = string.match(body, '<meta property="og:image" content="([^"]*)"')
     if og_img and og_img ~= "" then
       queue_url(og_img)
@@ -284,13 +292,16 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   local mfid = string.match(url, "^https?://bowlroll%.net/api/file/(%d+)/message$")
   if mfid and file_state[mfid] then
     local ok, data = pcall(cjson.decode, body)
-    if ok and type(data) == "table" and file_state[mfid].needs_key and not file_state[mfid].tried_dl then
-      local pw = extract_public_password(data["message"])
-      if pw then
-        queue_download_check(urls, mfid, pw)
-      elseif file_state[mfid].user_id and not file_state[mfid].checked_user_msg then
-        file_state[mfid].checked_user_msg = true
-        queue_url("https://bowlroll.net/api/user/" .. file_state[mfid].user_id .. "/message")
+    if ok and type(data) == "table" then
+      extract_outlinks(data["message"])
+      if file_state[mfid].needs_key and not file_state[mfid].tried_dl then
+        local pw = extract_public_password(data["message"])
+        if pw then
+          queue_download_check(urls, mfid, pw)
+        elseif file_state[mfid].user_id and not file_state[mfid].checked_user_msg then
+          file_state[mfid].checked_user_msg = true
+          queue_url("https://bowlroll.net/api/user/" .. file_state[mfid].user_id .. "/message")
+        end
       end
     end
     return urls
@@ -301,13 +312,15 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   if cfid and cpage then
     local ok, data = pcall(cjson.decode, body)
     if ok and type(data) == "table" then
-      if file_state[cfid] and file_state[cfid].needs_key and not file_state[cfid].tried_dl and type(data["comments"]) == "table" then
+      if type(data["comments"]) == "table" then
         for _, c in ipairs(data["comments"]) do
           if type(c) == "table" then
-            local pw = extract_public_password(c["comment"])
-            if pw then
-              queue_download_check(urls, cfid, pw)
-              break
+            extract_outlinks(c["comment"])
+            if file_state[cfid] and file_state[cfid].needs_key and not file_state[cfid].tried_dl then
+              local pw = extract_public_password(c["comment"])
+              if pw then
+                queue_download_check(urls, cfid, pw)
+              end
             end
           end
         end
@@ -325,6 +338,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   if muid then
     local ok, data = pcall(cjson.decode, body)
     if ok and type(data) == "table" then
+      extract_outlinks(data["message"])
       local pw = extract_public_password(data["message"])
       if pw then
         for fid_k, st in pairs(file_state) do
@@ -367,11 +381,13 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     return urls
   end
 
-  -- /api(/r18)?/user/<id>/displayed-files?page=<N>
-  local prefix_d, duid, dpage = string.match(url, "^https?://bowlroll%.net/api(/r18)?/user/(%d+)/displayed%-files%?page=(%d+)$")
-  if not duid then
+  -- /api/r18/user/<id>/displayed-files?page=<N> or /api/user/<id>/displayed-files?page=<N>
+  local prefix_d = ""
+  local duid, dpage = string.match(url, "^https?://bowlroll%.net/api/r18/user/(%d+)/displayed%-files%?page=(%d+)$")
+  if duid then
+    prefix_d = "/r18"
+  else
     duid, dpage = string.match(url, "^https?://bowlroll%.net/api/user/(%d+)/displayed%-files%?page=(%d+)$")
-    prefix_d = ""
   end
   if duid and dpage then
     local ok, data = pcall(cjson.decode, body)

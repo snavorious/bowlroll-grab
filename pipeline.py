@@ -97,9 +97,13 @@ TRACKER_HOST = "legacy-api.arpa.li"
 MULTI_ITEM_SIZE = 20
 LUA_SCRIPT = 'bowlroll.lua'
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-USE_IMPERSONATE = True
+USE_IMPERSONATE = False
 WAIT_SECONDS = 0.5
-EXTRA_WGET_ARGS = ['--header', 'Accept-Language: ja,en-US;q=0.9,en;q=0.8']
+EXTRA_WGET_ARGS = [
+    '--header', 'Accept-Language: ja,en-US;q=0.9,en;q=0.8',
+    '--header', 'X-Requested-With: XMLHttpRequest',
+    '--header', 'Origin: https://bowlroll.net',
+]
 
 
 class CheckIP(SimpleTask):

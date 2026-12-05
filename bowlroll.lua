@@ -47,16 +47,24 @@ local function extract_outlinks(text)
   end
 end
 local file_state = {}
+local url_item = {}
+local aborted_items = {}
+local url_tries = {}
 
 abort_item = function(item)
-  abortgrab = true
   if not item then
     item = item_name
   end
-  if item and not bad_items[item] then
-    io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
-    io.stdout:flush()
-    bad_items[item] = true
+  if item then
+    aborted_items[item] = true
+    if item == item_name then
+      abortgrab = true
+    end
+    if not bad_items[item] then
+      io.stdout:write("Aborting item " .. tostring(item) .. ".\n")
+      io.stdout:flush()
+      bad_items[item] = true
+    end
   end
 end
 
@@ -174,15 +182,24 @@ find_item = function(url)
 end
 
 set_item = function(url)
+  if url_item[url] then
+    local owner = url_item[url]
+    if owner ~= item_name then
+      item_name = owner
+      abortgrab = (aborted_items[owner] == true)
+    end
+    return
+  end
   local found = find_item(url)
   if found then
     item_type = found["type"]
     item_value = found["value"]
+    url_item[url] = found["raw"]
     if found["raw"] ~= item_name then
-      abortgrab = false
       retry_url = false
       tries = 0
       item_name = found["raw"]
+      abortgrab = (aborted_items[item_name] == true)
       print("Archiving item " .. item_name)
     end
   end
@@ -223,8 +240,10 @@ local function queue_download_check(urls, fid, password)
   if session_cookie and session_cookie ~= "" then
     hdrs["Cookie"] = session_cookie
   end
+  local dl_url = "https://bowlroll.net/api/file/" .. fid .. "/download-check"
+  url_item[dl_url] = st.owner or item_name
   table.insert(urls, {
-    url = "https://bowlroll.net/api/file/" .. fid .. "/download-check",
+    url = dl_url,
     method = "POST",
     body_data = body,
     headers = hdrs,
@@ -234,7 +253,8 @@ end
 wget.callbacks.get_urls = function(file, url, is_css, iri)
   local urls = {}
   downloaded[url] = true
-  if abortgrab then
+  local owner = url_item[url] or item_name
+  if owner and aborted_items[owner] then
     return urls
   end
 
@@ -250,6 +270,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
     seen[u] = true
     addedtolist[u] = true
+    url_item[u] = owner
     if hdrs then
       table.insert(urls, {url = u, headers = hdrs})
     else
@@ -275,6 +296,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
       needs_key = (dl_key == "true"),
       user_id = uid,
       page_url = url,
+      owner = owner,
       tried_dl = false,
       checked_user_msg = false,
     }
@@ -406,8 +428,12 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   local status_code = http_stat["statcode"]
   local url_str = url["url"]
   set_item(url_str)
-  if not item_name then
+  local owner = url_item[url_str] or item_name
+  if not owner then
     abort_item()
+    return false
+  end
+  if aborted_items[owner] then
     return false
   end
 
@@ -432,6 +458,7 @@ wget.callbacks.write_to_warc = function(url, http_stat)
   end
 
   retry_url = false
+  url_tries[url_str] = 0
   return true
 end
 
@@ -446,26 +473,31 @@ wget.callbacks.httploop_result = function(url, err, http_stat)
     return wget.actions.EXIT
   end
   set_item(url_str)
-  if abortgrab then
-    abort_item()
+  local owner = url_item[url_str] or item_name
+  if owner and aborted_items[owner] then
+    abort_item(owner)
     return wget.actions.EXIT
   end
   if retry_url or status_code == 0 or status_code == 429 or status_code >= 500 then
     retry_url = false
-    tries = tries + 1
-    if tries > 5 then
+    local t = (url_tries[url_str] or 0) + 1
+    url_tries[url_str] = t
+    tries = t
+    if t > 5 then
+      url_tries[url_str] = 0
       tries = 0
-      abort_item()
+      abort_item(owner)
       return wget.actions.EXIT
     end
     local sleep_time = math.max(2, math.random(
-      math.floor(math.pow(2, tries - 0.5)),
-      math.floor(math.pow(2, tries))
+      math.floor(math.pow(2, t - 0.5)),
+      math.floor(math.pow(2, t))
     ))
     os.execute("sleep " .. sleep_time)
     return wget.actions.CONTINUE
   end
   downloaded[url_str] = true
+  url_tries[url_str] = 0
   tries = 0
   return wget.actions.NOTHING
 end

@@ -26,6 +26,13 @@ local tries = 0
 
 local discovered_outlinks = {}
 
+-- JSON numbers decode to Lua numbers and 0 is truthy in Lua, so the API's
+-- "next_flag: 0" (no more pages) must be compared explicitly, not used as a
+-- boolean.
+local function flag_is_set(v)
+  return v == 1 or v == true or v == "1"
+end
+
 local function is_internal_host(host)
   if not host or host == "" then
     return true
@@ -351,7 +358,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
         end
       end
       local p = tonumber(cpage)
-      if data["next_flag"] and p and p < 2000 then
+      if flag_is_set(data["next_flag"]) and p and p < 2000 then
         queue_url("https://bowlroll.net/api/file/" .. cfid .. "/comments?page=" .. tostring(p + 1))
       end
     end
@@ -416,7 +423,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   end
   if duid and dpage then
     local ok, data = pcall(cjson.decode, body)
-    if ok and type(data) == "table" and data["next_flag"] then
+    if ok and type(data) == "table" and flag_is_set(data["next_flag"]) then
       local p = tonumber(dpage)
       if p and p < 2000 then
         queue_url("https://bowlroll.net/api" .. (prefix_d or "") .. "/user/" .. duid .. "/displayed-files?page=" .. tostring(p + 1))

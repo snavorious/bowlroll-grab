@@ -167,16 +167,19 @@ find_item = function(url)
       return {["type"] = itype, ["value"] = val, ["raw"] = raw}
     end
   end
-  if not item_name then
-    local fid = string.match(url, "^https?://bowlroll%.net/file/(%d+)")
-             or string.match(url, "^https?://bowlroll%.net/r18/file/(%d+)")
-    if fid then
-      return {["type"] = "file", ["value"] = fid, ["raw"] = "file:" .. fid}
-    end
-    local uid = string.match(url, "^https?://bowlroll%.net/user/(%d+)")
-    if uid then
-      return {["type"] = "user", ["value"] = uid, ["raw"] = "user:" .. uid}
-    end
+  -- Redirect attribution: bowlroll.net 302s "/file/<id>" to "/r18/file/<id>"
+  -- for mature files, and "/r18/file/<id>" is never in item_map. This must
+  -- run for every URL, not just the first item's URLs: in a 20-item batch,
+  -- sub-items 2..N arrive at their redirected URL, and gating this on
+  -- `not item_name` attributes them to item 1.
+  local fid = string.match(url, "^https?://[%w%-%.]*bowlroll%.net/file/(%d+)")
+           or string.match(url, "^https?://[%w%-%.]*bowlroll%.net/r18/file/(%d+)")
+  if fid then
+    return {["type"] = "file", ["value"] = fid, ["raw"] = "file:" .. fid}
+  end
+  local uid = string.match(url, "^https?://[%w%-%.]*bowlroll%.net/user/(%d+)")
+  if uid then
+    return {["type"] = "user", ["value"] = uid, ["raw"] = "user:" .. uid}
   end
   return nil
 end

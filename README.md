@@ -10,25 +10,27 @@ project covering this site.
 ## Scope
 
 Every file's page -- title, uploader, description, tags, comments,
-related-file links, thumbnail, checksums -- and every uploader's profile
+related-file links, thumbnail -- and every uploader's profile
 page -- bio fields, self-introduction text, avatar, their page's own
 recent-uploads widget and complete file listing -- is visible to anyone with
 no account, and archived unconditionally. External links found in a
 description, in comments, or in a profile's self-introduction/linked site
 are also collected (`outlinks` -- candidates for ArchiveTeam's **URLs**
 project, tracker `urls`, IA collection `archiveteam_urls` -- not the
-older, unrelated URLTeam project -- see `bowlcore.extract_outlinks()`).
+older, unrelated URLTeam project -- see `extract_outlinks()` in
+`bowlroll.lua`).
 ArchiveTeam's real, official `*-grab` projects feed these into the URLs
 project automatically, at archive time, via a live backfeed API
 (`POST https://legacy-api.arpa.li/backfeed/legacy/<key>`, confirmed
 directly from `deviantart-grab`/`reddit-grab`/`subscene-grab`/
 `bufftoon-grab`/`youtube-grab`'s own source) -- this pipeline implements
-the identical mechanism (`warcutil.submit_backfeed()`, wired in via
-`BR_URLS_BACKFEED_KEY`), but ships it **off by default**, because `<key>`
-is a project-and-queue-specific credential only ArchiveTeam issues once a
-project is actually registered, and this one isn't (see "Still open" /
-SUBMISSION.md). Without a key, outlinks fall back to the sidecar/WARC
-`resource` record they've always gotten. **Downloading** the file itself is
+the identical mechanism (in `wget.callbacks.finish()` in `bowlroll.lua`,
+wired in via `BR_URLS_BACKFEED_KEY`), but ships it **off by default**,
+because `<key>` is a project-and-queue-specific credential only ArchiveTeam
+issues once a project is actually registered, and this one isn't (see
+"Still open" / SUBMISSION.md). Outlinks are held in memory and submitted to
+the backfeed only when a key is set; without one they are not persisted
+anywhere (no sidecar, no WARC `resource` record) -- see SUBMISSION.md §5. **Downloading** the file itself is
 a separate, per-file
 permission the uploader sets (`download_control`): `public` (anyone), `login`
 (any account), `permission` (the uploader's individually-approved followers
@@ -44,8 +46,8 @@ anonymous request in two narrow, specific ways:
   describes exactly this for a different Japanese host ("Files can be put
   behind a password, provided by the uploader next to where the URL is
   pasted... also in the file comment or account description"), and it's
-  real and common on bowlroll.net too. `bowlcore.extract_public_password()`
-  was shaped entirely by sampling real descriptions -- a targeted web
+  real and common on bowlroll.net too. `extract_public_password()` in
+  `bowlroll.lua` was shaped entirely by sampling real descriptions -- a targeted web
   search, then live random and recently-uploaded `download_key=true` files
   pulled directly off the site -- not written from guesses. The literal
   form varies more than it first looked: `Password/パスワード: betaMiku4`,
@@ -59,27 +61,23 @@ anonymous request in two narrow, specific ways:
   explicit followers-only language -- and none of those are extracted. See
   the function's docstring for the exact real examples of each that shaped
   it, on both sides.
-* **An operator's own session** (`SESSION_COOKIE` in `pipeline.py`, read
-  from the `BR_SESSION_COOKIE` environment variable, unset -- i.e. fully
-  anonymous -- by default): used *only* as a fallback after the anonymous
-  attempt is refused, and *only* for the download-check request and the
-  file fetch that follows a success. The page, thumbnail, description,
-  tags, comments and related-file fetches stay anonymous regardless of
-  whether a session is configured. Getting a session actually usable does
-  require one authenticated page load first (bowlroll's csrf tokens are
-  session-bound -- a token scraped anonymously is refused on an
-  authenticated request), but that load is never written to the WARC and
-  nothing from it is kept beyond the token string: the authenticated view
-  of the page itself must never become part of the archive. The
+* **An operator's own session** (read from the `BR_SESSION_COOKIE`
+  environment variable, unset -- i.e. fully anonymous -- by default): used
+  *only* as a fallback after the anonymous attempt is refused, and *only*
+  for the download-check request and the file fetch that follows a success.
+  `pipeline.py` deliberately does not attach the cookie to the command-line
+  wget arguments; `bowlroll.lua` attaches it, per-request, only to the
+  download-check XHR and to the one file fetch the server hands back. The
+  page, thumbnail, description, tags, comments and related-file fetches
+  stay anonymous regardless of whether a session is configured. The
   download-check and file-fetch transactions that *do* use the session ARE
   recorded to the WARC with the `Cookie` header included as actually sent
   -- an explicit operator choice: the WARC should show precisely what
   happened. Operators who configure this are choosing to publish that
   session value as part of the archive; never hardcode a real session
   value into this repo, each operator sets their own, locally, if they want
-  this at all. (`Authorization` -- unused anywhere in this codebase today
-  -- still gets redacted by `http_request()` if one is ever added; only
-  `Cookie` was made an exception, on request.)
+  this at all. There is no `Authorization` header anywhere in this
+  codebase.
 
 **What either unlocks in practice is modest.** Sampling found the site's
 real, dominant gate is "the uploader specifically approved this account as a
@@ -113,7 +111,7 @@ confirmed against the real, live site, not guessed):
 GET  /file/<id>                        page shell + embedded metadata
 GET  /api/file/<id>/message            description text
 GET  /api/file/<id>/tags               tags
-GET  /api/file/<id>/comments?page=N    comments (paginated)
+GET  /api/file/<id>/comments?page=N    comments (paginated, capped at page 2000)
 GET  /api/file/<id>/into-files         related/linked files
 POST /api/file/<id>/download-check     -> {"url": "..."} iff allowed
 GET  /user/<id>                        profile page shell + embedded bio
@@ -121,8 +119,14 @@ GET  /api/user/<id>/message            self-introduction text (説明文)
 GET  /api/user/<id>/latest-files       the profile page's home-tab recent-
                                         activity widget (capped by design)
 GET  /api/user/<id>/displayed-files    the "ファイル一覧" tab's COMPLETE file
-                                        listing, paginated (page/next_flag)
+                                        listing, paginated (page/next_flag,
+                                        capped at page 2000)
 ```
+
+Comment and displayed-files pagination stop as soon as the server's
+`next_flag` is not set -- compared with an explicit `flag_is_set()`, since
+the API's `0` is truthy in Lua -- and in any case cap out at page 2000 as a
+safety net against a response that never terminates.
 
 `displayed-files`, not `latest-files`, is the complete per-user listing --
 confirmed against a 35-file uploader (page 1 alone returned all 35,
@@ -135,19 +139,18 @@ Both page shells also carry their illustration as a standard OpenGraph
 avatar (frequently hosted off-site entirely, on Twitter/Facebook/GitHub's own
 profile-picture proxy) -- fetched and archived the same as everything else.
 The file page's MD5/SHA1 checksums sit in a plain, static, readonly `<input>`
-(an earlier version of this project wrongly assumed they were JS-rendered
-and skipped them) and are scraped too.
+in the page itself -- so they are preserved in the archive as part of the
+page HTML. (The pre-migration Python core additionally extracted them into
+structured output; that extraction did not survive the wget-at port.)
 
-Every one of those is written to the per-item WARC as a real, HTTP-framed
+Every one of those is written to the per-item WARC by Wget+AT itself
+(`--warc-file`, with `--warc-dedup-url-agnostic`) as a real, HTTP-framed
 `response` record paired with a `request` record (status line, headers,
 `WARC-IP-Address`, `WARC-Concurrent-To`) -- the convention every other
-ArchiveTeam/IIPC WARC follows, written by a small, hand-rolled WARC/1.0
-writer (`warcutil.py`) with no WARC-library dependency: ArchiveTeam's own
-wiki rates `warcio` "No" for writing WARCs (long-standing data-preservation
-bugs), and `qwarc` -- AT's own rapid-archiving framework -- has been
-removing it from its writer for the same reason. `.warc.zst` (zstd, with the
-project's shared trained dictionary when available) is used when
-`zstandard` is installed; otherwise plain `.warc.gz`.
+ArchiveTeam/IIPC WARC follows. There is no WARC-writing dependency in this
+repository. `.warc.zst` (zstd, with the project's shared trained
+dictionary when available) is used when `zstandard` is installed; otherwise
+plain `.warc.gz`.
 
 ### `robots.txt`, and why the download IS fetched anyway
 
@@ -204,16 +207,17 @@ pip install git+https://github.com/ArchiveTeam/seesaw-kit.git
 run-pipeline --concurrent 2 pipeline.py YOURNICKHERE
 ```
 
-Seesaw-kit (last released 2017) needs a small Python 3.10+ compatibility shim
-for both itself and its pinned `tornado` dependency; `warrior-install.sh`
-installs it automatically inside Docker. Outside Docker, on Python 3.10+,
-install it yourself before running anything that imports `seesaw`:
-
-```
-python3 -c "import sysconfig,shutil; p=sysconfig.get_paths()['purelib']; \
-  shutil.copy('_py310_compat.py', p); \
-  open(p+'/_py310_compat.pth','w').write('import _py310_compat')"
-```
+Seesaw-kit (last released 2017) needs a small Python 3.10+ compatibility
+shim for both itself and its pinned `tornado` dependency (Python 3.10+
+removed `collections.MutableMapping`, which it imports). The Docker base
+image this project's Dockerfile builds on (`atdr.meo.ws/archiveteam/grab-base:nss`,
+the standard ArchiveTeam warrior base) already ships it; outside Docker,
+install an equivalent shim into your environment before running anything
+that imports `seesaw` -- e.g. a small module imported at startup that maps
+`collections.MutableMapping` et al. to their `collections.abc` counterparts
+(a `.pth` file in `site-packages` does this). `warrior-install.sh` in this
+repo is currently a no-op stub; the Dockerfile alone defines the runtime
+environment.
 
 ### Optional: using your own session
 
@@ -246,18 +250,26 @@ identity, without authorization.
 ## Tests
 
 ```
-pip install zstandard
-python3 tests/test_core.py tests/test_pipeline.py
+pip install -r requirements.txt
+python3 -m pytest tests/    # or: python3 tests/test_pipeline.py
 ```
 
-Both are fully offline (`test_core.py` mocks every HTTP call; `test_pipeline.py`
-stubs seesaw itself). Run `bowlcore.py` directly against the live site to
-exercise the real network path:
+`tests/test_pipeline.py` (5 tests) exercises the pulled pieces of the
+pipeline offline: WgetArgs construction (Lua script, item seeds, retry and
+outreach headers), WARC integrity verification and bad-items handling
+(`SetBadUrls` pops aborted sub-items from the batch), `MoveFiles`, the zstd
+dictionary path, and the Lua itself against a mock wget callback
+environment (password extraction, R18 `/r18/` routing, `write_to_warc`
+attribution for the `/r18/file/` redirect). It needs `seesaw` importable
+(see Setup); nothing in the test touches the network.
 
-```
-python3 -c "import bowlcore; print(bowlcore.archive_file('329670', '/tmp/out', log=print))"
-python3 -c "import bowlcore; print(bowlcore.archive_profile('771977', '/tmp/out', log=print))"
-```
+The current, post-migration pipeline has also been run against the live
+site end to end (2026-12-06): `file:316631` and `user:771977` both passed
+WgetDownload + CheckIntegrity + SetBadUrls + MoveFiles with every response
+200 and real archived content (the file bytes are correctly not fetched --
+it is `permission`-gated; the user profile archived the page, bio,
+latest-files, the complete 25-item displayed-files listing, and the
+avatar).
 
 Beyond these unit tests, the actual, unmodified `run-warrior3` ArchiveTeam
 Warrior appliance has been run against this exact repository end to end
@@ -279,7 +291,7 @@ own `/api/common-latest-files`), each fetched live and classified (see
 | live, with parseable file-size metadata | 42.5% |
 
 **Estimate: ≈155,000 live files totaling ≈4.7 TB.** Metadata-only
-preservation (description, checksum, uploader) is real and unconditional
+preservation (description, uploader, checksums via the page itself) is real and unconditional
 for the never-existed and deleted cases too -- the table above is
 specifically about recoverable **file bytes**. Of the 42.5% live share,
 only a further subset is openly downloadable without an account (see

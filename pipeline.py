@@ -547,8 +547,10 @@ class WgetArgs(object):
             wget_args.extend(["--wait", str(WAIT_SECONDS), "--random-wait"])
         if EXTRA_WGET_ARGS:
             wget_args.extend(EXTRA_WGET_ARGS)
-        if os.environ.get("BR_SESSION_COOKIE"):
-            wget_args.extend(["--header", "Cookie: " + os.environ["BR_SESSION_COOKIE"]])
+        # BR_SESSION_COOKIE is deliberately NOT attached here. The Lua
+        # script attaches it to the download-check XHR and the one file fetch
+        # that follows it, and nothing else: file pages, API endpoints and
+        # third-party hosts (e.g. pbs.twimg.com avatars) stay anonymous.
         if item.get("zstd_dict_path"):
             wget_args.extend([
                 "--warc-compression-use-zstd",

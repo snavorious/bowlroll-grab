@@ -59,11 +59,15 @@ timeliness is a precedent, not a rumor, and it is a current one:
 
 Two repos, mirroring the `deviantart-grab`/`deviantart-items` split:
 
-* **`bowlroll-grab`** (this repo) — the warrior pipeline. `bowlcore.py`
-  archives one file or one user profile (page, thumbnail/avatar, tags,
-  comments, self-introduction, checksums, outlinks, and the file bytes
-  themselves when not blocked); `pipeline.py` wires that into a seesaw
-  `ConfigInterpolation` pipeline producing `.warc.zst`/`.warc.gz`.
+* **`bowlroll-grab`** (this repo) — the warrior pipeline. `pipeline.py` is
+  a seesaw config (CheckIP → GetItemFromTracker → PrepareDirectories →
+  WgetDownload → CheckIntegrity → SetBadUrls → MoveFiles + the upload
+  tasks); the archiving itself is done by Wget+AT driven by `bowlroll.lua`,
+  which archives one file or one user profile per sub-item — file page,
+  thumbnail, tags, comments, description, outlinks, and the file
+  bytes themselves when not blocked; user profile page, related-file
+  widget, complete displayed-files listing, and the file fetch on top of
+  that when the download is permitted.
 * **`bowlroll-items`** — the seeder. Walks both the file-id and user-id
   spaces (both bare sequential integers from 1) independently, with
   separate resumable state, and writes items in the `file:<id>` /
@@ -105,8 +109,8 @@ Zero of 34 were openly public; this matches the qualitative finding from
 this project's earlier password-gating research, done on a separate sample,
 that true `public` downloads are rare. 1 of 34 (and, after this round's
 comment/uploader-bio fallback fix, slightly more in principle, though not
-observed in a follow-up spot check of 10 — see `bowlcore.py`'s
-`find_published_password`) had an uploader-published password this project
+observed in a follow-up spot check of 10 — see `bowlroll.lua`'s
+`extract_public_password`) had an uploader-published password this project
 can actually extract and use.
 
 File-size distribution (the 34 live samples, parsed from the page's own
@@ -119,11 +123,11 @@ magnitude, not precise.
 ≈4.7 TB**, of which this project can currently fetch bytes for an estimated
 small minority (0/34 unconditionally; password-extractable and session-
 fallback cases add some more, uncounted precisely here) — the rest is
-archived as complete metadata (title, description, checksums, thumbnail,
+archived as complete metadata (title, description, checksums via the page itself, thumbnail,
 comments, tags, outlinks) without the file payload, per this project's
 explicit scope (see README: no login-wall or follower-permission bypass).
 Metadata-only preservation is still real preservation — it is what makes a
-deleted file's existence, description, and checksum recoverable even when
+deleted file's existence, description, and checksum (in the archived page HTML) recoverable even when
 its bytes are not — but it should not be confused with full-corpus byte
 preservation, which this sample suggests is well under half of the id
 space even before counting the permission gate. The permission gate itself
@@ -144,34 +148,36 @@ hosted here, and this project captures full bytes for every one of those.
   fetched for outlinks at zero extra request cost; the bio costs one more
   request, made only when the first two come up empty.
 * **Outlinks** are collected from a file's description + comments and a
-  profile's self-introduction + linked-site field, written as a
-  `.outlinks.txt` sidecar and a WARC `resource` record, as candidates for
-  ArchiveTeam's **URLs** project (tracker `urls`; not the older, unrelated
-  URLTeam project). ArchiveTeam's real, official `*-grab` projects submit
-  these automatically at archive time via a live backfeed API
+  profile's self-introduction, submitted to ArchiveTeam's **URLs** project
+  (tracker `urls`; not the older, unrelated URLTeam project) as candidates.
+  ArchiveTeam's real, official `*-grab` projects submit these automatically
+  at archive time via a live backfeed API
   (`POST https://legacy-api.arpa.li/backfeed/legacy/<key>`) — confirmed
   directly from `deviantart-grab`'s, `reddit-grab`'s, and several other
   official projects' own source; this project implements the identical
-  mechanism (`warcutil.submit_backfeed()`), gated behind an explicit
-  `BR_URLS_BACKFEED_KEY` operator setting. It ships **off**, since `<key>`
-  is a project-and-queue-specific credential only ArchiveTeam issues once
-  a project is registered, which this one isn't — the same category of
-  gap as not having a real tracker (§5).
+  mechanism (`wget.callbacks.finish()` in `bowlroll.lua`), gated behind an
+  explicit `BR_URLS_BACKFEED_KEY` operator setting. It ships **off**, since
+  `<key>` is a project-and-queue-specific credential only ArchiveTeam issues
+  once a project is registered, which this one isn't — the same category of
+  gap as not having a real tracker (§5). Without a key, collected outlinks
+  are not persisted anywhere (see §5).
 * **A profile's self-introduction text** (`GET /api/user/<id>/message`)
   is fetched and recorded.
 
-All of the above are covered by tests in `tests/test_core.py`, exercised
-against live site responses (a known deleted id, and real gated files'
-message/comment/bio endpoints) before being committed.
+All of the above are covered by tests in `tests/test_pipeline.py`,
+exercised against a mock wget callback environment (no network) for the
+Lua password-extraction and routing paths.
 
 ## 4. Test status
 
 ```
-$ python3 tests/test_core.py      # 19 assertions, all pass
-$ python3 tests/test_pipeline.py  # 8 assertions, all pass
+$ python3 -m pytest tests/             # 5 tests, all pass
+$ python3 tests/test_pipeline.py       # same, directly
 ```
 
-Both suites pass on a fresh clone of the pushed repository.
+The suite passes on a fresh clone of the pushed repository. It is offline:
+`tests/test_pipeline.py` stubs the wget callback environment in Lua and the
+seesaw-facing Python glue.
 
 **The actual, unmodified ArchiveTeam Warrior appliance (`run-warrior3`) has
 now been run against this project, live, end to end** -- the same standard
@@ -212,21 +218,38 @@ copy" of the project was needed -- `bowlroll-grab` already has `pipeline.py`
 at the repository root, the layout both the Docker and non-Docker install
 paths require, so the real repository structure was used as-is.
 
+**Post-migration live check (2026-12-06).** The current wget-at + Lua
+pipeline was run against the live bowlroll.net site end to end (local
+harness, tracker/rsync tasks deliberately not run): `file:316631` and
+`user:771977` both passed WgetDownload → CheckIntegrity → SetBadUrls →
+MoveFiles with every response 200. `file:316631` archived the page, bio,
+tags, comments, into-files listing and the 2.4 MB thumbnail; the file bytes
+were correctly not fetched (`permission` + download key, no published
+password found). `user:771977` archived the profile page, self-introduction
+(bio), latest-files (12), the complete 25-item displayed-files listing
+(`next_flag: 0`), and the avatar.
+
 **Two real bugs found and fixed after this round of validation:**
 
 * A sibling project (`newsmth-grab`), while adding the identical
   outlinks feature this project already had, found that `urlsplit()` can
   raise `ValueError` ("Invalid IPv6 URL") on some real URL-shaped text
   instead of just finding no hostname -- a previously undiscovered latent
-  crash risk in `extract_outlinks()`, present here too (just never
-  triggered by this project's own sampled real content). Fixed with a
-  `try/except`, with a regression test.
-* `fetch_comments_all` and `fetch_displayed_files_all` paginated via
-  `while True`, stopping only when the server's own `next_flag` said so
-  or a request failed -- unlike every other paginated loop in this
-  project family, which caps itself at some `max_pages` as a safety net
-  against a response that never actually terminates. Added a
-  `max_pages=2000` default to both, with a regression test for each.
+  crash risk in the Python core's `extract_outlinks()`, present here too
+  (just never triggered by this project's own sampled real content). The
+  wget-at + Lua port does not use `urlsplit()` for outlinks at all (the
+  host is taken by a pattern match in `bowlroll.lua`, and the backfeed
+  payload is NUL-separated raw URLs), so that crash mode does not exist
+  there.
+* Comment and displayed-files pagination were originally written as
+  `while True` loops, stopping only when the server's own `next_flag` said
+  so or a request failed -- unlike every other paginated loop in this
+  project family, which caps itself at some maximum page count as a safety
+  net against a response that never actually terminates. The wget-at + Lua
+  port keeps this safety net with a `p < 2000` cap on both loops in
+  `bowlroll.lua`, and compares `next_flag` via an explicit `flag_is_set()`
+  (the API's `0` is truthy in Lua) so pagination actually terminates on the
+  server's signal instead of running away on it.
 
 ## 5. Still open
 
@@ -255,6 +278,14 @@ paths require, so the real repository structure was used as-is.
   research this session): the only "revision" field found anywhere is an
   internal cache-busting counter on thumbnail image tokens, not a
   browsable history a user-facing page exposes.
+* **Outlinks are not archived without a backfeed key.** The wget-at + Lua
+  port collects outlinks in memory and submits them to the URLs backfeed
+  only when `BR_URLS_BACKFEED_KEY` is set; without a key they are written
+  to neither the WARC (as a `resource` record) nor a sidecar file, and
+  `%(warc_file_base)s_data.txt` is uploaded empty. The pre-migration
+  `.outlinks.txt` sidecar did not survive the port. If outlink archiving
+  without a key matters for a tracker submission, the fallback should be
+  restored in `bowlroll.lua` (writing the collected set to `_data.txt`).
 * Recommended concurrency (2) and the IP-visibility note (README "Before
   you run this") are this project's own precautionary defaults, not
   measured ceilings — there is no real-world run yet to revise them from.
